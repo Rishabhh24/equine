@@ -3,17 +3,21 @@
 # SPDX-License-Identifier: MIT
 
 import contextlib
+import os
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable
 from itertools import chain
-from typing import Any, Self, TypeVar
+from typing import Any, Self
 
 import icontract
 import torch
+from torch._C._nn import _parse_to
 from torch.utils.data import TensorDataset
 
 from .equine_output import EquineOutput
+
+MIN_TEMPERATURE = 1e-3  # the smallest temperature calibration leaves
 
 
 @contextlib.contextmanager
@@ -40,10 +44,6 @@ def _eval_mode(module: torch.nn.Module):
                 m.train(training)
         for m, training in modes.items():
             m.training = training
-
-
-# A type variable for Equine objects
-AnyEquine = TypeVar("AnyEquine", bound="Equine")
 
 
 def _named_device(name: str) -> torch.device | None:
@@ -103,6 +103,35 @@ def _apply_to_stored_tensors(
             setattr(module, "device", str(reference.device))
 
 
+def _refuse_one_step_cast_off_mps(
+    model: torch.nn.Module, device: torch.device | None, dtype: torch.dtype | None
+) -> None:
+    """
+    Raise ``ValueError`` naming the two-step move when ``device`` is the CPU,
+    ``dtype`` is float64 or complex128 and one of ``model``'s parameters or
+    buffers is on MPS.
+    """
+    repairs = {
+        torch.float64: "model.cpu().double()",
+        torch.complex128: "model.cpu().to(torch.complex128)",
+    }
+    if (
+        dtype in repairs
+        and device is not None
+        and device.type == "cpu"
+        and any(
+            t.device.type == "mps" for t in chain(model.parameters(), model.buffers())
+        )
+    ):
+        name = str(dtype).removeprefix("torch.")
+        raise ValueError(
+            f"Cannot move this model from MPS to the CPU and cast it to {name} in one "
+            "call: torch's one-step copy off MPS gives wrong values (mostly zeros) or "
+            "raises an 'Undefined type' error, depending on the torch version. Move "
+            f"it first, then cast: {repairs[dtype]}"
+        )
+
+
 class Equine(torch.nn.Module, ABC):
     """EQUINE Abstract Base Class (ABC):
     EQUINE is set up to extend torch's nn.Module to enrich it with
@@ -116,7 +145,7 @@ class Equine(torch.nn.Module, ABC):
     embedding_model : torch.nn.Module
         The embedding model to use.
     head_layers : int, optional
-        The number of layers to use in the model head, by default 1.
+        Stored as ``head_layers``, by default 1. No model reads it.
     device : str, optional
         The device to train the equine model on (defaults to cpu).
     feature_names : list[str], optional
@@ -133,7 +162,7 @@ class Equine(torch.nn.Module, ABC):
     feature_names : list[str], optional
         List of strings of the names of the tabular features (ex ["duration", "fiat_mean", ...])
     head_layers : int
-        The number of linear layers to append to the embedding model (default 1, not always used).
+        The ``head_layers`` argument. No model reads it.
     label_names : list[str], optional
         List of strings of the names of the labels (ex ["streaming", "voip", ...])
     train_summary : dict[str, Any]
@@ -141,9 +170,27 @@ class Equine(torch.nn.Module, ABC):
 
     Raises
     ------
-    NotImplementedError
-        If any of the abstract methods are not implemented.
+    TypeError
+        If a subclass that does not implement every abstract method is instantiated.
+
+    Notes
+    -----
+    The methods refuse input a model cannot use with ``ValueError``. They refuse
+    examples that are not a tensor, and complex examples while the model's
+    parameters are real. They refuse examples whose shape or dtype differs from
+    that of the examples an ``EquineGP`` trained on, or else from that of the
+    support examples, when the embedding model raises any error on them but
+    ``torch.OutOfMemoryError``. Against the examples an ``EquineGP`` trained on,
+    any two floating dtypes count as the same. An ``EquineProtonet`` also refuses
+    examples that its embedding model does not embed to one row per example.
+    ``EquineGP.train_model`` and ``calibrate_model`` refuse a dataset whose examples
+    are single numbers. A model that has taken in no data (in its first
+    ``train_model`` or ``update_support``), and an ``EquineGP`` loaded from a file
+    without ``input_example`` and without a support, pass on the embedding model's
+    error as it is.
     """
+
+    temperature: torch.Tensor
 
     def __init__(
         self,
@@ -157,9 +204,9 @@ class Equine(torch.nn.Module, ABC):
         self.embedding_model = embedding_model
         self.head_layers = head_layers
         self.train_summary: dict[str, Any] = {
-            "numTrainExamples": 0,
+            "numTrainExamples": [],
             "dateTrained": "",
-            "modelType": "",
+            "modelType": self.__class__.__name__,
         }
         self.device = device
         self.to(device)
@@ -182,6 +229,30 @@ class Equine(torch.nn.Module, ABC):
         _apply_to_stored_tensors(self, fn, recurse)
         return self
 
+    def to(self, *args: Any, **kwargs: Any) -> Self:
+        """
+        ``nn.Module.to``. A move to the CPU with a cast to float64 or complex128,
+        while a parameter or buffer is on MPS, raises ``ValueError`` naming the
+        two-step move (``model.cpu().double()`` for float64) and leaves the model
+        as it was.
+        """
+        device, dtype, _, _ = _parse_to(*args, **kwargs)
+        _refuse_one_step_cast_off_mps(self, device, dtype)
+        return super().to(*args, **kwargs)
+
+    def type(self, dst_type: torch.dtype | str) -> Self:
+        """
+        ``nn.Module.type``. A CPU tensor type of float64 or complex128, by class
+        (``torch.DoubleTensor``) or by name (``"torch.DoubleTensor"``,
+        ``"torch.ComplexDoubleTensor"``), while a parameter or buffer is on MPS,
+        raises ``ValueError`` naming the two-step move (``model.cpu().double()`` for
+        float64) and leaves the model as it was.
+        """
+        if not isinstance(dst_type, torch.dtype):
+            target = torch.empty(0, device="cpu").type(dst_type)
+            _refuse_one_step_cast_off_mps(self, target.device, target.dtype)
+        return super().type(dst_type)
+
     @abstractmethod
     def forward(self, X: torch.Tensor) -> torch.Tensor:
         """
@@ -196,7 +267,11 @@ class Equine(torch.nn.Module, ABC):
         Returns
         -------
         torch.Tensor
-            The output of the model.
+            The output of the model, which depends on the subclass:
+            ``EquineGP`` returns logits divided by ``temperature``;
+            ``EquineProtonet`` returns class probabilities, the softmax of the
+            negated distances to the class prototypes, with the distances
+            divided by ``temperature`` first when ``use_temperature`` is True.
 
         """
         raise NotImplementedError
@@ -291,25 +366,25 @@ class Equine(torch.nn.Module, ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def save(self, path: str) -> None:
+    def save(self, path: str | os.PathLike[str]) -> None:
         """
         Upon implementation, save the model to the given file path.
 
         Parameters
         ----------
-        path : str
+        path : str | os.PathLike[str]
             File path to save the model to.
         """
         raise NotImplementedError
 
     @classmethod
-    def load(cls, path: str) -> Self:
+    def load(cls, path: str | os.PathLike[str]) -> Self:
         """
         Upon implementation, load the model from the given file path.
 
         Parameters
         ----------
-        path : str
+        path : str | os.PathLike[str]
             File path to load the model from.
 
         Returns

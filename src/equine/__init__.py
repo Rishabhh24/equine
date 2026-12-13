@@ -4,7 +4,10 @@
 
 from typing import TYPE_CHECKING
 
-from .architectures import MLP  # importing this registers "equine.*" architectures
+from .architectures import (  # importing this registers "equine.*" architectures
+    MLP,
+    SpectralResidualMLP,
+)
 from .equine import Equine, EquineOutput
 from .equine_gp import EquineGP
 from .equine_protonet import CovType, EquineProtonet
@@ -16,7 +19,7 @@ from .registry import (
     registered_architectures,
 )
 from .utils import (
-    _warn_if_torch_crashes_with_threads,
+    LegacyFormatError,
     brier_score,
     brier_skill_score,
     expected_calibration_error,
@@ -27,8 +30,6 @@ from .utils import (
     generate_train_summary,
     mahalanobis_distance_nosq,
 )
-
-_warn_if_torch_crashes_with_threads()
 
 if not TYPE_CHECKING:  # pragma: no cover
     try:
@@ -44,7 +45,9 @@ __all__ = [
     "EquineGP",
     "EquineProtonet",
     "CovType",
+    "LegacyFormatError",
     "MLP",
+    "SpectralResidualMLP",
     "embedding_architecture",
     "embedding_recipe",
     "register_embedding_architecture",
